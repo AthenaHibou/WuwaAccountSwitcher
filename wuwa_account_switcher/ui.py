@@ -6,7 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from threading import Event, Thread
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QSettings, Qt, QTimer
 from PySide6.QtGui import QCloseEvent, QFont
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
 from . import mas
 from .config import DEFAULT_STARTUP_TIMEOUT, Settings, Timing, load, save, valid_account
 from .installation import locate_installation
+from .tutorial import TourStep, TutorialOverlay
 
 _STYLE = """
 QWidget { color: #222631; font-size: 13px; }
@@ -162,9 +163,51 @@ class ConfigWindow(QMainWindow):
         tabs.setDocumentMode(True)
         tabs.tabBar().setDrawBase(False)
         panel.addWidget(tabs)
-        tabs.addTab(self._setup_launch(settings), "启动设置")
+        launch_tab = self._setup_launch(settings)
+        mas_tab = self._setup_mas()
+        tabs.addTab(launch_tab, "启动设置")
         tabs.addTab(self._setup_advanced(settings.timing), "高级设置")
-        tabs.addTab(self._setup_mas(), "MAS 接入")
+        tabs.addTab(mas_tab, "MAS 接入")
+        self.tutorial_preferences = QSettings(
+            "WuwaAccountSwitcher", "WuwaAccountSwitcher"
+        )
+        self.tutorial = TutorialOverlay(
+            workspace,
+            tabs,
+            (
+                TourStep(
+                    self.installation_button,
+                    launch_tab,
+                    "选择鸣潮安装目录",
+                    "选择 launcher.exe 所在文件夹或游戏安装目录，工具会自动填好客户端和启动程序。",
+                ),
+                TourStep(
+                    self.account_editor,
+                    launch_tab,
+                    "添加要切换的账号",
+                    "输入游戏已保存账号的手机号后四位。输入后可直接保存配置或开始测试，备注选填。",
+                ),
+                TourStep(
+                    self.enter_game,
+                    launch_tab,
+                    "决定登录后的停留位置",
+                    "两种模式都会登录目标账号。默认停在「点击连接」，勾选后才继续进入游戏。",
+                ),
+                TourStep(
+                    self.test_button,
+                    launch_tab,
+                    "测试启动并切换",
+                    "选好账号后点测试，期间保持鸣潮在前台。运行记录会显示启动、切换和交接结果。",
+                ),
+                TourStep(
+                    self.export_button,
+                    mas_tab,
+                    "导出 MAS 任务前脚本",
+                    "导出 .cmd 后，在 MAS 对应账号里启用「任务前执行脚本」。由本工具启动鸣潮时，关闭 MAS 的游戏启动托管。",
+                ),
+            ),
+        )
+        self.tutorial.dismissed.connect(self._finish_tutorial)
 
         footer = _label(f"配置文件  {path}", "muted")
         footer.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -194,7 +237,9 @@ class ConfigWindow(QMainWindow):
         self.cancel_button = _button("取消测试", self.stop.set)
         self.cancel_button.setEnabled(False)
         self.test_button = _button("测试启动并切换", self.test, primary=True)
+        self.help_button = _button("使用教程", self.show_tutorial)
         for widget in (
+            self.help_button,
             self.status,
             _button("保存配置", self.save),
             self.cancel_button,
@@ -218,6 +263,10 @@ class ConfigWindow(QMainWindow):
         card.addWidget(self.empty_accounts)
         card.addWidget(self.account_list, 1)
 
+        self.account_editor = QWidget()
+        editor = QVBoxLayout(self.account_editor)
+        editor.setContentsMargins(0, 0, 0, 0)
+        editor.setSpacing(8)
         fields = QHBoxLayout()
         self.suffix = QLineEdit()
         self.suffix.setMaxLength(4)
@@ -231,14 +280,15 @@ class ConfigWindow(QMainWindow):
         self.name.returnPressed.connect(self.change_account)
         fields.addWidget(self.suffix)
         fields.addWidget(self.name, 1)
-        card.addLayout(fields)
+        editor.addLayout(fields)
 
         controls = QHBoxLayout()
         controls.addWidget(_button("添加 / 更新账号", self.change_account))
         self.remove_button = _button("移除", self.remove_account)
         controls.addWidget(self.remove_button)
         controls.addStretch(1)
-        card.addLayout(controls)
+        editor.addLayout(controls)
+        card.addWidget(self.account_editor)
 
     def _setup_log(self, parent: QVBoxLayout) -> None:
         frame, card = _card()
@@ -258,7 +308,8 @@ class ConfigWindow(QMainWindow):
         form.setSpacing(10)
         header = QHBoxLayout()
         header.addWidget(_label("游戏启动", "section"), 1)
-        header.addWidget(_button("选择游戏目录", self.choose_installation))
+        self.installation_button = _button("选择游戏目录", self.choose_installation)
+        header.addWidget(self.installation_button)
         form.addLayout(header)
         form.addWidget(
             _label("选择安装目录后自动填充下列两个路径。", "muted", wrap=True)
@@ -391,6 +442,23 @@ class ConfigWindow(QMainWindow):
         )
         form.addStretch()
         return tab
+
+    def show_tutorial(self) -> None:
+        if not self.running:
+            hidden = self.tutorial_preferences.value(
+                "tutorial/hidden", False, type=bool
+            )
+            self.tutorial.start(hidden)
+
+    def show_startup_tutorial(self) -> None:
+        if self.isVisible() and not self.tutorial_preferences.value(
+            "tutorial/hidden", False, type=bool
+        ):
+            self.show_tutorial()
+
+    def _finish_tutorial(self, hidden: bool) -> None:
+        self.tutorial_preferences.setValue("tutorial/hidden", hidden)
+        self.help_button.setFocus()
 
     def _reset_timing(self):
         defaults = Timing()
@@ -548,6 +616,7 @@ class ConfigWindow(QMainWindow):
         self.running = True
         self.stop.clear()
         self.test_button.setEnabled(False)
+        self.help_button.setEnabled(False)
         self.cancel_button.setEnabled(True)
         self.status.setText("测试中")
         self._record(f"开始测试尾号 {settings.account}")
@@ -580,6 +649,7 @@ class ConfigWindow(QMainWindow):
                 self.running = False
                 self.status.setText(kind)
                 self.test_button.setEnabled(True)
+                self.help_button.setEnabled(True)
                 self.cancel_button.setEnabled(False)
                 if self.closing:
                     self.close()
@@ -627,4 +697,5 @@ def show(path: Path):
         raise
     window = ConfigWindow(path, settings)
     window.show()
+    QTimer.singleShot(250, window.show_startup_tutorial)
     app.exec()
