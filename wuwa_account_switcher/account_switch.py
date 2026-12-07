@@ -866,15 +866,49 @@ def _choose_account(hwnd: int, suffix: str) -> None:
     raise RuntimeError("未能在登录页确认目标账号，请检查游戏中是否已保存该账号")
 
 
+def _check_login_blockers(items: list[_tool_ocr.OCRItem]) -> None:
+    if find_game_maintenance_text(text for text, _ in items):
+        raise GameMaintenanceDetected("鸣潮服务器未开放")
+    if _find_text(items, ("安全验证", "滑块验证", "短信验证", "验证码")):
+        raise RuntimeError("游戏要求人工验证")
+
+
+def _entry_button(items: list[_tool_ocr.OCRItem]) -> _tool_ocr.Box | None:
+    return _find_title_enter_box(items) or _find_text(items, ("点击连接",))
+
+
+def _submit_login(hwnd: int, suffix: str, *, timeout: int = 90) -> None:
+    deadline = time.monotonic() + timeout
+    next_click = 0.0
+    attempts = 0
+    ready_frames = 0
+    while time.monotonic() < deadline:
+        items = _read_texts(hwnd)
+        _check_login_blockers(items)
+        form_visible = _find_text(items, _LOGIN_PAGE_TEXTS) is not None
+        if not form_visible and _entry_button(items):
+            ready_frames += 1
+            if ready_frames >= 2:
+                return
+        else:
+            ready_frames = 0
+        if form_visible and attempts < 3 and time.monotonic() >= next_click:
+            form = _read_texts(hwnd, _LOGIN_ROI)
+            accounts = _visible_accounts(form)
+            login = next((box for text, box in form if text == "登录"), None)
+            if len(accounts) == 1 and accounts[0][0] == suffix and login:
+                _click_box(hwnd, login, after_sleep=_timing.get().transition_wait)
+                attempts += 1
+                next_click = time.monotonic() + 4
+        _pause(1)
+    if not attempts:
+        raise RuntimeError("未能在目标账号的登录页识别并提交登录")
+    raise RuntimeError("等待登录后待连接画面超时")
+
+
 def _enter_game(
     hwnd: int, on_log: Callable[[str], None], *, timeout: int = 180
 ) -> None:
-    login_box = next(
-        (box for text, box in _read_texts(hwnd, _LOGIN_ROI) if text == "登录"), None
-    )
-    if login_box is None:
-        raise RuntimeError("未识别到登录按钮")
-    _click_box(hwnd, login_box, after_sleep=_timing.get().transition_wait)
     deadline = time.monotonic() + timeout
     next_entry_click = 0.0
     entry_attempts = 0
@@ -882,10 +916,7 @@ def _enter_game(
     waiting_for_reward = False
     while time.monotonic() < deadline:
         items = _read_texts(hwnd)
-        if find_game_maintenance_text(text for text, _ in items):
-            raise GameMaintenanceDetected("鸣潮服务器未开放")
-        if _find_text(items, ("安全验证", "滑块验证", "短信验证", "验证码")):
-            raise RuntimeError("游戏要求人工验证")
+        _check_login_blockers(items)
         reward = _find_text(items, ("观测卡奖励", "点击领取今日"))
         if reward:
             if not waiting_for_reward:
@@ -899,7 +930,7 @@ def _enter_game(
             if _open_terminal_if_ready(hwnd, items):
                 return
             next_ready_probe = time.monotonic() + _timing.get().scene_probe
-        entry = _find_title_enter_box(items) or _find_text(items, ("点击连接",))
+        entry = _entry_button(items)
         if entry and entry_attempts < 6 and time.monotonic() >= next_entry_click:
             _click_box(hwnd, entry, after_sleep=_timing.get().transition_wait)
             entry_attempts += 1
@@ -940,6 +971,8 @@ def switch_account(
     hwnd = _switch_to_login(hwnd, on_log, client_path=client_path)
     _choose_account(hwnd, suffix)
     on_log("已在登录页确认目标账号")
+    _submit_login(hwnd, suffix)
+    on_log("已完成登录，游戏处于待连接界面")
     if enter_game:
         _enter_game(hwnd, on_log)
         on_log("已进入可操作画面")

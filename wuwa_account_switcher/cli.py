@@ -26,8 +26,18 @@ def parser() -> argparse.ArgumentParser:
         "--launch-arg", action="append", help="本次启动参数，可重复传入"
     )
     enter = result.add_mutually_exclusive_group()
-    enter.add_argument("--enter-game", dest="enter_game", action="store_true")
-    enter.add_argument("--no-enter-game", dest="enter_game", action="store_false")
+    enter.add_argument(
+        "--enter-game",
+        dest="enter_game",
+        action="store_true",
+        help="登录完成后点击连接进入游戏",
+    )
+    enter.add_argument(
+        "--no-enter-game",
+        dest="enter_game",
+        action="store_false",
+        help="登录完成后停在待连接界面",
+    )
     result.set_defaults(enter_game=None)
     return result
 

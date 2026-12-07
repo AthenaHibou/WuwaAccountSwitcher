@@ -1,344 +1,556 @@
+"""Qt configuration window for the standalone tool."""
+
 import queue
 import subprocess
-import tkinter as tk
+from datetime import datetime
 from pathlib import Path
 from threading import Event, Thread
-from tkinter import filedialog, messagebox, ttk
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QCloseEvent, QFont
+from PySide6.QtWidgets import (
+    QAbstractSpinBox,
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QSpinBox,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
 
 from . import mas
-from .config import Settings, Timing, load, save, valid_account
+from .config import DEFAULT_STARTUP_TIMEOUT, Settings, Timing, load, save, valid_account
+from .installation import locate_installation
+
+_STYLE = """
+QWidget { color: #222631; font-size: 13px; }
+QWidget#workspace { background: #f2f1ee; }
+QMessageBox { background-color: #f8f7f4; }
+QMessageBox QLabel { color: #222631; }
+QFrame#card {
+    background: #ffffff; border: 1px solid #deded9; border-radius: 14px;
+}
+QLabel#title { font-size: 28px; font-weight: 700; color: #1c222f; }
+QLabel#section { font-size: 17px; font-weight: 700; }
+QLabel#muted { color: #62666e; }
+QLabel#status {
+    background: #e8f5fa; color: #155f77; border: 1px solid #c6e7f1;
+    border-radius: 9px; padding: 6px 12px; font-weight: 600;
+}
+QPushButton, QLineEdit, QSpinBox, QComboBox {
+    background: #fbfaf8; border: 1px solid #ddded9; border-radius: 8px;
+    padding: 6px 10px; min-height: 22px;
+}
+QPushButton { background: white; }
+QPushButton:hover { background: #eaf7fc; border-color: #7bc6dd; }
+QPushButton:pressed { background: #d9f0f8; }
+QPushButton#primary { background: #007eaa; color: white; border-color: #007eaa; font-weight: 700; }
+QPushButton#primary:hover { background: #006e96; }
+QPushButton:disabled { background: #f3f2ef; color: #777b83; border-color: #e2e2dd; }
+QLineEdit:focus, QSpinBox:focus, QComboBox:focus, QPushButton:focus {
+    border-color: #008bb6;
+}
+QListWidget { border: none; background: white; outline: 0; }
+QListWidget::item {
+    background: #faf9f7; border: 1px solid #e3e3df; border-radius: 10px;
+    margin: 0 1px 6px; padding: 10px 12px; min-height: 33px;
+}
+QListWidget::item:hover { background: #eef8fc; }
+QListWidget::item:selected {
+    background: #eaf7fc; color: #15556d; border-color: #77c4db; font-weight: 600;
+}
+QPlainTextEdit {
+    background: #faf9f7; border: 1px solid #e1e1dc; border-radius: 9px;
+    padding: 7px; selection-background-color: #bce3f1; selection-color: #1a3843;
+}
+QTabWidget::pane, QTabBar::base { border: none; }
+QTabBar::tab {
+    background: #f4f3f0; border: 1px solid #e5e3df; border-radius: 8px;
+    padding: 7px 10px; margin: 0 4px 6px 0; color: #5d6470;
+}
+QTabBar::tab:selected { background: #e9f6fb; border-color: #8bcadd; color: #15556d; font-weight: 600; }
+QCheckBox { spacing: 7px; }
+QCheckBox::indicator:unchecked {
+    background: white; border: 1px solid #a6aeba; border-radius: 3px;
+}
+"""
 
 
-class ConfigWindow:
-    def __init__(self, root: tk.Tk, path: Path, settings: Settings) -> None:
-        self.root = root
+def _label(text: str, style: str | None = None, *, wrap: bool = False) -> QLabel:
+    label = QLabel(text)
+    label.setTextFormat(Qt.TextFormat.PlainText)
+    label.setWordWrap(wrap)
+    if style:
+        label.setObjectName(style)
+    return label
+
+
+def _button(text, action, *, primary=False) -> QPushButton:
+    button = QPushButton(text)
+    button.clicked.connect(action)
+    if primary:
+        button.setObjectName("primary")
+    return button
+
+
+def _notify(
+    parent: QWidget | None, icon: QMessageBox.Icon, title: str, text: str
+) -> None:
+    dialog = QMessageBox(icon, title, text, QMessageBox.StandardButton.Ok, parent)
+    dialog.setOption(QMessageBox.Option.DontUseNativeDialog)
+    dialog.setTextFormat(Qt.TextFormat.PlainText)
+    dialog.setStyleSheet(_STYLE)
+    dialog.exec()
+
+
+def _card() -> tuple[QFrame, QVBoxLayout]:
+    frame = QFrame()
+    frame.setObjectName("card")
+    layout = QVBoxLayout(frame)
+    layout.setContentsMargins(16, 15, 16, 15)
+    layout.setSpacing(10)
+    return frame, layout
+
+
+class ConfigWindow(QMainWindow):
+    def __init__(self, path: Path, settings: Settings) -> None:
+        super().__init__()
         self.path = path
         self.accounts = dict(settings.accounts)
-        self.client = tk.StringVar(value=settings.client)
-        self.launcher = tk.StringVar(value=settings.launcher)
-        self.arguments = tk.StringVar(
-            value=subprocess.list2cmdline(settings.launch_arguments)
-        )
-        self.startup_timeout = tk.StringVar(value=str(settings.startup_timeout))
-        self.timing_values = {}
-        self.enter_game = tk.BooleanVar(value=settings.enter_game)
-        self.account = tk.StringVar(value=settings.account)
-        self.suffix = tk.StringVar()
-        self.name = tk.StringVar()
-        self.mode = tk.StringVar(value=next(iter(mas.OVERRIDES)))
-        self.command_text = tk.StringVar()
-        self.status = tk.StringVar(value=f"配置文件  {path}")
         self.stop = Event()
         self.messages = queue.SimpleQueue()
         self.running = False
         self.closing = False
 
-        root.title("鸣潮账号切换")
-        root.geometry("760x655")
-        root.minsize(620, 605)
-        root.protocol("WM_DELETE_WINDOW", self.close)
-        root.columnconfigure(0, weight=1)
-        root.rowconfigure(0, weight=1)
-        notebook = ttk.Notebook(root, padding=12)
-        notebook.grid(row=0, column=0, sticky="nsew")
-        setup = ttk.Frame(notebook, padding=16)
-        integration = ttk.Frame(notebook, padding=16)
-        notebook.add(setup, text="启动和账号")
-        notebook.add(integration, text="MAS 接入")
-        advanced = ttk.Frame(notebook, padding=16)
-        notebook.add(advanced, text="高级设置")
-        self._setup_advanced(advanced, settings.timing)
+        self.setWindowTitle("WuwaAccountSwitcher · 鸣潮账号切换")
+        self.resize(1100, 745)
+        self.setMinimumSize(855, 655)
 
-        setup.columnconfigure(1, weight=1)
-        self._file_field(setup, 0, "客户端", self.client)
-        self._file_field(setup, 2, "启动程序", self.launcher)
-        ttk.Label(
-            setup, text="用于定位游戏窗口，请选择 Client-Win64-Shipping.exe。"
-        ).grid(row=1, column=1, sticky="w", pady=(0, 8))
-        ttk.Label(
-            setup, text="可选游戏目录的 Wuthering Waves.exe 或官方 launcher.exe。"
-        ).grid(row=3, column=1, sticky="w", pady=(0, 8))
-        ttk.Label(setup, text="启动参数").grid(
-            row=4, column=0, sticky="w", padx=(0, 12)
+        workspace = QWidget()
+        workspace.setObjectName("workspace")
+        self.setCentralWidget(workspace)
+        page = QVBoxLayout(workspace)
+        page.setContentsMargins(24, 20, 24, 16)
+        page.setSpacing(16)
+        page.addLayout(self._header())
+        content = QHBoxLayout()
+        content.setSpacing(16)
+        page.addLayout(content, 1)
+
+        left = QVBoxLayout()
+        left.setSpacing(14)
+        content.addLayout(left, 5)
+        self._setup_accounts(left)
+        self._setup_log(left)
+
+        side, panel = _card()
+        side.setMinimumWidth(332)
+        content.addWidget(side, 4)
+        tabs = QTabWidget()
+        tabs.setDocumentMode(True)
+        tabs.tabBar().setDrawBase(False)
+        panel.addWidget(tabs)
+        tabs.addTab(self._setup_launch(settings), "启动设置")
+        tabs.addTab(self._setup_advanced(settings.timing), "高级设置")
+        tabs.addTab(self._setup_mas(), "MAS 接入")
+
+        footer = _label(f"配置文件  {path}", "muted")
+        footer.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        page.addWidget(footer)
+        self.setStyleSheet(_STYLE)
+        self.suffix.textChanged.connect(self.update_command)
+        self.refresh_accounts(settings.account)
+        self._record("就绪")
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.poll)
+        self.timer.start(100)
+
+    def _header(self) -> QHBoxLayout:
+        top = QHBoxLayout()
+        heading = QVBoxLayout()
+        heading.setSpacing(3)
+        heading.addWidget(_label("鸣潮账号切换", "title"))
+        heading.addWidget(
+            _label("启动客户端并登录目标账号，交给 MAS 或继续进入游戏。", "muted")
         )
-        ttk.Entry(setup, textvariable=self.arguments).grid(
-            row=4, column=1, columnspan=2, sticky="ew", pady=4
-        )
-        ttk.Label(setup, text="游戏启动超时（秒）").grid(
-            row=5, column=0, sticky="w", padx=(0, 12)
-        )
-        ttk.Spinbox(
-            setup,
-            from_=30,
-            to=540,
-            increment=15,
-            textvariable=self.startup_timeout,
-            width=8,
-        ).grid(row=5, column=1, sticky="w", pady=4)
-        ttk.Label(setup, text="默认 180 秒。检测到游戏就绪后立即继续。").grid(
-            row=6, column=1, sticky="w", pady=(0, 6)
-        )
-        ttk.Checkbutton(setup, text="切换后进入游戏", variable=self.enter_game).grid(
-            row=7, column=1, sticky="w", pady=(6, 12)
+        top.addLayout(heading, 1)
+
+        self.status = _label("空闲", "status")
+        self.status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.status.setMinimumWidth(73)
+        self.status.setFixedHeight(36)
+        self.cancel_button = _button("取消测试", self.stop.set)
+        self.cancel_button.setEnabled(False)
+        self.test_button = _button("测试启动并切换", self.test, primary=True)
+        for widget in (
+            self.status,
+            _button("保存配置", self.save),
+            self.cancel_button,
+            self.test_button,
+        ):
+            top.addWidget(widget)
+        return top
+
+    def _setup_accounts(self, parent: QVBoxLayout) -> None:
+        frame, card = _card()
+        parent.addWidget(frame, 3)
+        card.addWidget(_label("切换账号", "section"))
+        card.addWidget(
+            _label("填写游戏登录页里已保存账号的手机号后四位。", "muted", wrap=True)
         )
 
-        accounts = ttk.LabelFrame(setup, text="已保存的账号尾号", padding=12)
-        accounts.grid(row=8, column=0, columnspan=3, sticky="nsew")
-        setup.rowconfigure(8, weight=1)
-        accounts.rowconfigure(0, weight=1)
-        accounts.columnconfigure(1, weight=1)
-        self.account_list = ttk.Treeview(
-            accounts, columns=("suffix", "name"), show="headings", height=5
-        )
-        self.account_list.heading("suffix", text="手机号后四位")
-        self.account_list.heading("name", text="备注")
-        self.account_list.column("suffix", width=112, stretch=False)
-        self.account_list.grid(
-            row=0, column=0, columnspan=4, sticky="nsew", pady=(0, 8)
-        )
-        self.account_list.bind("<<TreeviewSelect>>", self.select_account)
-        ttk.Entry(accounts, textvariable=self.suffix, width=12).grid(
-            row=1, column=0, sticky="w"
-        )
-        ttk.Entry(accounts, textvariable=self.name).grid(
-            row=1, column=1, sticky="ew", padx=8
-        )
-        ttk.Button(accounts, text="添加 / 更新", command=self.change_account).grid(
-            row=1, column=2
-        )
-        ttk.Button(accounts, text="移除", command=self.remove_account).grid(
-            row=1, column=3, padx=(8, 0)
-        )
+        self.account_list = QListWidget()
+        self.account_list.setAccessibleName("切换账号")
+        self.account_list.currentItemChanged.connect(self.select_account)
+        self.empty_accounts = _label("还没有账号，可以在下方添加。", "muted", wrap=True)
+        card.addWidget(self.empty_accounts)
+        card.addWidget(self.account_list, 1)
 
-        bar = ttk.Frame(setup)
-        bar.grid(row=9, column=0, columnspan=3, sticky="ew", pady=(12, 0))
-        ttk.Button(bar, text="保存配置", command=self.save).pack(side="left")
-        self.test_button = ttk.Button(bar, text="测试启动并切换", command=self.test)
-        self.test_button.pack(side="left", padx=8)
-        self.cancel_button = ttk.Button(
-            bar, text="取消测试", command=self.stop.set, state="disabled"
-        )
-        self.cancel_button.pack(side="left")
+        fields = QHBoxLayout()
+        self.suffix = QLineEdit()
+        self.suffix.setMaxLength(4)
+        self.suffix.setPlaceholderText("手机号后四位")
+        self.suffix.setAccessibleName("手机号后四位")
+        self.suffix.setMaximumWidth(130)
+        self.name = QLineEdit()
+        self.name.setPlaceholderText("备注（选填）")
+        self.name.setAccessibleName("账号备注")
+        self.suffix.returnPressed.connect(self.change_account)
+        self.name.returnPressed.connect(self.change_account)
+        fields.addWidget(self.suffix)
+        fields.addWidget(self.name, 1)
+        card.addLayout(fields)
 
-        integration.columnconfigure(0, weight=1)
-        guide = (
-            "1. 在 MAS 的通用脚本编辑页，关闭「游戏配置」里的「启用游戏相关功能」。\n\n"
-            "2. 保留第三方脚本的运行入口。到该脚本的账号编辑页，开启「任务前执行脚本」，"
-            "选择下面导出的 .cmd 文件。每个账号使用自己的文件。\n\n"
-            "3. 命令行显式传入 --enter-game 或 --no-enter-game 时，只覆盖本次运行。"
-            "省略时沿用界面保存的开关。\n\n"
-            "MAS 会记录前置脚本失败并继续运行第三方脚本。"
-        )
-        ttk.Label(integration, text=guide, wraplength=540, justify="left").grid(
-            row=0, column=0, sticky="w", pady=(0, 14)
-        )
-        self.account_choices = ttk.Combobox(
-            integration, textvariable=self.account, state="readonly"
-        )
-        self.account_choices.grid(row=1, column=0, sticky="ew", pady=4)
-        ttk.Combobox(
-            integration,
-            textvariable=self.mode,
-            values=tuple(mas.OVERRIDES),
-            state="readonly",
-        ).grid(row=2, column=0, sticky="ew", pady=4)
-        ttk.Entry(integration, textvariable=self.command_text, state="readonly").grid(
-            row=3, column=0, sticky="ew", pady=(8, 4)
-        )
-        output = ttk.Frame(integration)
-        output.grid(row=4, column=0, sticky="ew")
-        ttk.Button(output, text="复制命令", command=self.copy_command).pack(side="left")
-        ttk.Button(output, text="导出 .cmd", command=self.export).pack(
-            side="left", padx=8
-        )
-        ttk.Label(
-            root, textvariable=self.status, padding=(16, 4, 16, 10), wraplength=610
-        ).grid(row=1, column=0, sticky="ew")
-        self.account.trace_add("write", self.update_command)
-        self.mode.trace_add("write", self.update_command)
-        self.refresh_accounts()
-        self.root.after(100, self.poll)
+        controls = QHBoxLayout()
+        controls.addWidget(_button("添加 / 更新账号", self.change_account))
+        self.remove_button = _button("移除", self.remove_account)
+        controls.addWidget(self.remove_button)
+        controls.addStretch(1)
+        card.addLayout(controls)
 
-    def _setup_advanced(self, parent: ttk.Frame, timing: Timing) -> None:
-        fields = (
-            ("click_delay", "点击前停顿", "光标移到目标后，等多久再点击。"),
-            (
-                "control_wait",
-                "菜单和选号等待",
-                "按 Esc、打开下拉或选择账号后，等多久再识别。",
-            ),
-            (
-                "transition_wait",
-                "切换画面等待",
-                "提交登录、点击连接或返回登录页后，先等多久。",
-            ),
-            (
-                "scene_probe",
-                "场景探测间隔",
-                "画面状态未知时，隔多久检查一次是否已进入场景。",
-            ),
-            (
-                "connect_retry",
-                "连接重试间隔",
-                "仍停留在连接入口时，两次尝试之间额外等待的时间。",
-            ),
+    def _setup_log(self, parent: QVBoxLayout) -> None:
+        frame, card = _card()
+        parent.addWidget(frame, 2)
+        card.addWidget(_label("运行记录", "section"))
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setAccessibleName("运行记录")
+        self.log.setMaximumBlockCount(300)
+        self.log.setMinimumHeight(112)
+        card.addWidget(self.log, 1)
+
+    def _setup_launch(self, settings: Settings) -> QWidget:
+        tab = QWidget()
+        form = QVBoxLayout(tab)
+        form.setContentsMargins(0, 11, 0, 0)
+        form.setSpacing(10)
+        header = QHBoxLayout()
+        header.addWidget(_label("游戏启动", "section"), 1)
+        header.addWidget(_button("选择游戏目录", self.choose_installation))
+        form.addLayout(header)
+        form.addWidget(
+            _label("选择安装目录后自动填充下列两个路径。", "muted", wrap=True)
         )
-        for index, (key, title, hint) in enumerate(fields):
-            row = index * 2
-            variable = tk.StringVar(value=f"{getattr(timing, key):g}")
-            self.timing_values[key] = variable
-            ttk.Label(parent, text=f"{title}（秒）").grid(
-                row=row, column=0, sticky="w", padx=(0, 12)
+        self.client = self._file_field(form, "客户端", settings.client)
+        self.launcher = self._file_field(form, "启动程序", settings.launcher)
+        self.arguments = QLineEdit(subprocess.list2cmdline(settings.launch_arguments))
+        self.arguments.setPlaceholderText("选填")
+        self._field(form, "启动参数", self.arguments)
+
+        self.startup_timeout = QSpinBox()
+        self.startup_timeout.setRange(30, 540)
+        self.startup_timeout.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.startup_timeout.setSingleStep(15)
+        self.startup_timeout.setSuffix(" 秒")
+        self.startup_timeout.setValue(settings.startup_timeout)
+        self._field(form, "游戏启动超时", self.startup_timeout)
+        form.addWidget(
+            _label(
+                f"默认 {DEFAULT_STARTUP_TIMEOUT} 秒，游戏就绪后提前继续。",
+                "muted",
+                wrap=True,
             )
-            ttk.Entry(parent, textvariable=variable, width=10).grid(
-                row=row, column=1, sticky="w", pady=(6, 2)
-            )
-            ttk.Label(parent, text=hint).grid(
-                row=row + 1, column=1, sticky="w", pady=(0, 8)
-            )
-        ttk.Button(parent, text="恢复默认间隔", command=self._reset_timing).grid(
-            row=10, column=0, sticky="w", pady=(12, 0)
-        )
-        ttk.Button(parent, text="保存配置", command=self.save).grid(
-            row=10, column=1, sticky="w", pady=(12, 0)
         )
 
-    def _reset_timing(self) -> None:
-        defaults = Timing()
-        for name, variable in self.timing_values.items():
-            variable.set(f"{getattr(defaults, name):g}")
+        self.enter_game = QCheckBox("切换后进入游戏")
+        self.enter_game.setChecked(settings.enter_game)
+        form.addWidget(self.enter_game)
+        form.addWidget(_label("关闭时，完成登录后停在待连接界面。", "muted", wrap=True))
+        form.addStretch()
+        return tab
 
-    def _file_field(self, parent, row, label, variable):
-        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", padx=(0, 12))
-        ttk.Entry(parent, textvariable=variable).grid(
-            row=row, column=1, sticky="ew", pady=4
-        )
+    def choose_installation(self) -> None:
+        current = self.launcher.text().strip() or self.client.text().strip()
+        base = Path(current).parent if current else Path.home()
+        folder = QFileDialog.getExistingDirectory(self, "选择鸣潮安装目录", str(base))
+        if not folder:
+            return
+        try:
+            client, launcher = locate_installation(Path(folder))
+        except (OSError, ValueError) as error:
+            _notify(self, QMessageBox.Icon.Warning, "未能识别游戏目录", str(error))
+            return
+        self.client.setText(str(client))
+        self.launcher.setText(str(launcher))
+        self._record("已填充鸣潮客户端和启动程序，请保存配置。")
+
+    @staticmethod
+    def _field(layout: QVBoxLayout, label: str, input_widget: QWidget) -> None:
+        caption = _label(label)
+        caption.setBuddy(input_widget)
+        layout.addWidget(caption)
+        input_widget.setAccessibleName(label)
+        layout.addWidget(input_widget)
+
+    def _file_field(self, layout: QVBoxLayout, label: str, value: str) -> QLineEdit:
+        field = QLineEdit(value)
+        field.setAccessibleName(label)
+        caption = _label(label)
+        caption.setBuddy(field)
+        layout.addWidget(caption)
+        row = QHBoxLayout()
+        row.addWidget(field, 1)
 
         def choose():
-            selected = filedialog.askopenfilename(
-                parent=self.root, filetypes=[("应用程序", "*.exe")]
+            selected, _ = QFileDialog.getOpenFileName(
+                self, label, field.text(), "应用程序 (*.exe)"
             )
             if selected:
-                variable.set(selected)
+                field.setText(selected)
 
-        ttk.Button(parent, text="浏览", command=choose).grid(
-            row=row, column=2, padx=(8, 0)
+        row.addWidget(_button("浏览", choose))
+        layout.addLayout(row)
+        return field
+
+    def _setup_advanced(self, timing: Timing) -> QWidget:
+        tab = QWidget()
+        form = QVBoxLayout(tab)
+        form.setContentsMargins(0, 11, 0, 0)
+        form.setSpacing(9)
+        form.addWidget(_label("操作间隔", "section"))
+        self.timing_values = {}
+        for key, title in (
+            ("click_delay", "点击前停顿"),
+            ("control_wait", "菜单和选号等待"),
+            ("transition_wait", "切换画面等待"),
+            ("scene_probe", "场景探测间隔"),
+            ("connect_retry", "连接重试间隔"),
+        ):
+            field = QLineEdit(f"{getattr(timing, key):g}")
+            self.timing_values[key] = field
+            self._field(form, f"{title}（秒）", field)
+        form.addStretch()
+        form.addWidget(_button("恢复默认间隔", self._reset_timing))
+        return tab
+
+    def _setup_mas(self) -> QWidget:
+        tab = QWidget()
+        form = QVBoxLayout(tab)
+        form.setContentsMargins(0, 11, 0, 0)
+        form.setSpacing(11)
+        form.addWidget(_label("任务前脚本", "section"))
+        form.addWidget(
+            _label(
+                "关闭通用脚本「游戏配置」中的「启用游戏相关功能」。在对应账号下开启「任务前执行脚本」，选择导出的 .cmd。",
+                "muted",
+                wrap=True,
+            )
         )
+        self.mode = QComboBox()
+        self.mode.addItems(list(mas.OVERRIDES))
+        self._field(form, "交接方式", self.mode)
+        self.mode.currentTextChanged.connect(self.update_command)
+        self.command_text = QPlainTextEdit()
+        self.command_text.setReadOnly(True)
+        self.command_text.setMaximumHeight(114)
+        self._field(form, "命令预览", self.command_text)
+        actions = QHBoxLayout()
+        self.copy_button = _button("复制命令", self.copy_command)
+        self.export_button = _button("导出 .cmd", self.export, primary=True)
+        actions.addWidget(self.copy_button)
+        actions.addWidget(self.export_button)
+        form.addLayout(actions)
+        form.addWidget(
+            _label(
+                "显式参数仅覆盖本次运行。MAS 会记录前置脚本失败并继续运行主脚本。",
+                "muted",
+                wrap=True,
+            )
+        )
+        form.addStretch()
+        return tab
 
-    def refresh_accounts(self):
-        self.account_list.delete(*self.account_list.get_children())
-        for account, name in self.accounts.items():
-            self.account_list.insert("", "end", iid=account, values=(account, name))
-        self.account_choices.configure(values=tuple(self.accounts))
-        if self.account.get() not in self.accounts:
-            self.account.set(next(iter(self.accounts), ""))
-        if self.account.get():
-            self.account_list.selection_set(self.account.get())
+    def _reset_timing(self):
+        defaults = Timing()
+        for name, field in self.timing_values.items():
+            field.setText(f"{getattr(defaults, name):g}")
+        self._record("已恢复默认间隔。保存配置后生效。")
+
+    def _record(self, text: str) -> None:
+        self.log.appendPlainText(f"{datetime.now():%H:%M:%S}  {text}")
+
+    def account(self) -> str:
+        selected = self.account_list.currentItem()
+        return selected.data(Qt.ItemDataRole.UserRole) if selected else ""
+
+    def refresh_accounts(self, current: str = "") -> None:
+        self.account_list.blockSignals(True)
+        self.account_list.clear()
+        selected = 0
+        for row, (suffix, name) in enumerate(self.accounts.items()):
+            item = QListWidgetItem(f"{name or '未备注账号'}     ·     尾号 {suffix}")
+            item.setData(Qt.ItemDataRole.UserRole, suffix)
+            self.account_list.addItem(item)
+            if suffix == current:
+                selected = row
+        if self.accounts:
+            self.account_list.setCurrentRow(selected)
+        self.account_list.blockSignals(False)
+        self.empty_accounts.setVisible(not self.accounts)
+        self.select_account(self.account_list.currentItem())
+
+    def select_account(self, selected, _previous=None) -> None:
+        suffix = selected.data(Qt.ItemDataRole.UserRole) if selected else ""
+        self.suffix.setText(suffix)
+        self.name.setText(self.accounts.get(suffix, ""))
+        self.remove_button.setEnabled(bool(suffix))
         self.update_command()
 
-    def select_account(self, _event):
-        selection = self.account_list.selection()
-        if selection:
-            self.account.set(selection[0])
-            self.suffix.set(selection[0])
-            self.name.set(self.accounts.get(selection[0], ""))
-
     def change_account(self):
-        suffix = self.suffix.get().strip()
+        suffix = self.suffix.text().strip()
         if not valid_account(suffix):
-            messagebox.showerror(
-                "账号格式错误", "请输入四位手机号尾号。", parent=self.root
+            _notify(
+                self, QMessageBox.Icon.Warning, "账号格式错误", "请输入四位手机号尾号。"
             )
             return
-        self.accounts[suffix] = self.name.get().strip()
-        self.account.set(suffix)
-        self.refresh_accounts()
+        self.accounts[suffix] = self.name.text().strip()
+        self.refresh_accounts(suffix)
 
     def remove_account(self):
-        selection = self.account_list.selection()
-        if selection:
-            self.accounts.pop(selection[0])
+        suffix = self.account()
+        if suffix:
+            del self.accounts[suffix]
             self.refresh_accounts()
 
     def settings(self) -> Settings:
         try:
-            startup_timeout = int(self.startup_timeout.get())
-            values = {
-                name: float(variable.get())
-                for name, variable in self.timing_values.items()
+            timings = {
+                name: float(field.text()) for name, field in self.timing_values.items()
             }
         except ValueError as error:
-            raise ValueError("请输入数字形式的启动超时和操作间隔") from error
+            raise ValueError("请输入数字形式的操作间隔") from error
+        account = self.account()
+        accounts = dict(self.accounts)
+        draft = self.suffix.text().strip()
+        if draft:
+            if not valid_account(draft):
+                raise ValueError("请输入四位手机号尾号。")
+            account = draft
+            accounts[account] = self.name.text().strip()
         return Settings(
-            startup_timeout=startup_timeout,
-            timing=Timing(**values),
-            client=self.client.get().strip(),
-            launcher=self.launcher.get().strip(),
-            launch_arguments=split_windows_arguments(self.arguments.get()),
-            enter_game=self.enter_game.get(),
-            accounts=dict(self.accounts),
-            account=self.account.get(),
+            startup_timeout=self.startup_timeout.value(),
+            timing=Timing(**timings),
+            client=self.client.text().strip(),
+            launcher=self.launcher.text().strip(),
+            launch_arguments=split_windows_arguments(self.arguments.text()),
+            enter_game=self.enter_game.isChecked(),
+            accounts=accounts,
+            account=account,
         )
+
+    def _apply_accounts(self, settings: Settings) -> None:
+        if settings.accounts != self.accounts or settings.account != self.account():
+            self.accounts = settings.accounts
+            self.refresh_accounts(settings.account)
 
     def save(self) -> bool:
         try:
-            save(self.path, self.settings())
+            settings = self.settings()
+            save(self.path, settings)
         except (OSError, ValueError) as error:
-            messagebox.showerror("保存失败", str(error), parent=self.root)
+            _notify(self, QMessageBox.Icon.Warning, "保存失败", str(error))
             return False
-        self.status.set("配置已保存")
+        self._apply_accounts(settings)
+        self._record("配置已保存")
         return True
 
     def update_command(self, *_args):
-        account = self.account.get()
-        self.command_text.set(
-            mas.preview(mas.command(self.path, account, self.mode.get()))
+        account = self.suffix.text().strip() or self.account()
+        if not valid_account(account):
+            account = ""
+        text = (
+            mas.preview(mas.command(self.path, account, self.mode.currentText()))
             if account
             else ""
         )
+        self.command_text.setPlainText(text)
+        self.command_text.setPlaceholderText("选择账号后生成命令")
+        self.export_button.setEnabled(bool(account))
+        self.copy_button.setEnabled(bool(account))
 
     def copy_command(self):
-        if self.command_text.get():
-            self.root.clipboard_clear()
-            self.root.clipboard_append(self.command_text.get())
-            self.status.set("已复制命令")
+        text = self.command_text.toPlainText()
+        if text:
+            QApplication.clipboard().setText(text)
+            self._record("已复制命令")
 
     def export(self):
-        account = self.account.get()
-        if not account:
-            messagebox.showinfo(
-                "选择账号", "请先在「启动和账号」页添加账号。", parent=self.root
-            )
+        account = self.suffix.text().strip() or self.account()
+        if not valid_account(account):
             return
-        selected = filedialog.asksaveasfilename(
-            parent=self.root,
-            initialfile=f"wuwa-account-{account}.cmd",
-            defaultextension=".cmd",
-            filetypes=[("Windows 批处理", "*.cmd")],
+        selected, _ = QFileDialog.getSaveFileName(
+            self,
+            "导出任务前脚本",
+            f"wuwa-account-{account}.cmd",
+            "Windows 批处理 (*.cmd)",
         )
         if not selected or not self.save():
             return
+        target = Path(selected)
+        if target.suffix.lower() != ".cmd":
+            target = target.with_suffix(".cmd")
         try:
-            mas.export(Path(selected), mas.command(self.path, account, self.mode.get()))
+            mas.export(target, mas.command(self.path, account, self.mode.currentText()))
         except (OSError, ValueError) as error:
-            messagebox.showerror("导出失败", str(error), parent=self.root)
+            _notify(self, QMessageBox.Icon.Warning, "导出失败", str(error))
         else:
-            self.status.set(f"已导出 {selected}")
+            self._record(f"已导出 {target.name}")
 
     def test(self):
-        if not self.account.get():
-            messagebox.showinfo("选择账号", "请先添加并选择账号。", parent=self.root)
+        if self.running:
             return
         try:
             settings = self.settings()
         except ValueError as error:
-            messagebox.showerror("配置无效", str(error), parent=self.root)
+            _notify(self, QMessageBox.Icon.Warning, "配置无效", str(error))
             return
+        if not settings.account:
+            _notify(
+                self,
+                QMessageBox.Icon.Information,
+                "选择账号",
+                "请在左侧输入四位手机号尾号，或选择已保存的账号。",
+            )
+            return
+        self._apply_accounts(settings)
         self.running = True
         self.stop.clear()
-        self.test_button.configure(state="disabled")
-        self.cancel_button.configure(state="normal")
-        self.status.set("正在测试当前配置")
+        self.test_button.setEnabled(False)
+        self.cancel_button.setEnabled(True)
+        self.status.setText("测试中")
+        self._record(f"开始测试尾号 {settings.account}")
         Thread(target=self.run_test, args=(settings,), daemon=True).start()
 
     def run_test(self, settings):
@@ -347,36 +559,39 @@ class ConfigWindow:
 
             run(
                 settings,
-                on_log=lambda message: self.messages.put(("status", message)),
+                on_log=lambda message: self.messages.put(("log", message)),
                 stop=self.stop,
             )
+        except InterruptedError:
+            self.messages.put(("已取消", "测试已取消"))
         except Exception as error:  # noqa: BLE001  # Always finish the UI job after worker failure.
-            self.messages.put(("done", f"测试结束：{error}"))
+            self.messages.put(("失败", f"测试结束：{error}"))
         else:
-            self.messages.put(("done", "测试成功，游戏已交接"))
+            self.messages.put(("成功", "测试成功，游戏已交接"))
 
     def poll(self):
         while True:
             try:
                 kind, message = self.messages.get_nowait()
             except queue.Empty:
-                break
-            self.status.set(message)
-            if kind == "done":
+                return
+            self._record(message)
+            if kind != "log":
                 self.running = False
+                self.status.setText(kind)
+                self.test_button.setEnabled(True)
+                self.cancel_button.setEnabled(False)
                 if self.closing:
-                    self.root.destroy()
+                    self.close()
                     return
-                self.test_button.configure(state="normal")
-                self.cancel_button.configure(state="disabled")
-        self.root.after(100, self.poll)
 
-    def close(self):
+    def closeEvent(self, event: QCloseEvent) -> None:
         if self.running:
             self.closing = True
             self.stop.set()
+            event.ignore()
         else:
-            self.root.destroy()
+            event.accept()
 
 
 def split_windows_arguments(value: str) -> list[str]:
@@ -402,13 +617,14 @@ def split_windows_arguments(value: str) -> list[str]:
 
 
 def show(path: Path):
-    root = tk.Tk()
+    app = QApplication([])
+    app.setStyle("Fusion")
+    app.setFont(QFont("Microsoft YaHei UI", 10))
     try:
         settings = load(path)
     except (OSError, ValueError, TypeError) as error:
-        root.withdraw()
-        messagebox.showerror("配置读取失败", str(error), parent=root)
-        root.destroy()
+        _notify(None, QMessageBox.Icon.Critical, "配置读取失败", str(error))
         raise
-    ConfigWindow(root, path, settings)
-    root.mainloop()
+    window = ConfigWindow(path, settings)
+    window.show()
+    app.exec()

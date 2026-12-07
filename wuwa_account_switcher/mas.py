@@ -7,7 +7,7 @@ from pathlib import Path
 OVERRIDES = {
     "沿用已保存设置": (),
     "本次进入游戏": ("--enter-game",),
-    "本次停在登录页": ("--no-enter-game",),
+    "本次登录后停在待连接界面": ("--no-enter-game",),
 }
 
 
