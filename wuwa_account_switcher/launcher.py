@@ -48,12 +48,16 @@ def start_from_launcher(
                 (box for text, box in actions if text in {"进入游戏", "启动游戏"}), None
             )
             if play is not None:
-                _click_box(hwnd, play)
+                _click_box(hwnd, play, label="鸣潮启动器")
                 if clicked_at is None:
                     deadline = time.monotonic() + startup_timeout
                 clicked_at = time.monotonic()
                 on_log("已请求官方启动器进入游戏")
-            elif any(text in {"更新", "下载", "安装"} for text, _ in actions):
+            elif any(
+                keyword in text
+                for text, _ in actions
+                for keyword in ("更新", "下载", "安装")
+            ):
                 raise RuntimeError("请先在官方启动器完成更新或安装")
         _pause(2)
     raise RuntimeError("官方启动器未能拉起已配置的鸣潮客户端")

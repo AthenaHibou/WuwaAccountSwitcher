@@ -57,6 +57,12 @@ class _SwitchStopped(Exception):
     """停止时退出账号切换线程，之后才能归还游戏窗口。"""
 
 
+def _extend_deadline(target: float) -> None:
+    current = _deadline.get()
+    if current is not None and target > current:
+        _deadline.set(target)
+
+
 def _pause(seconds: float) -> None:
     deadline = _deadline.get()
     if deadline is not None:
@@ -196,9 +202,10 @@ def _activate_window(hwnd: int) -> None:
         _game_window.activate_window(hwnd, label=_WINDOW_LABEL, pause=_pause)
 
 
-def _client_size(hwnd: int) -> tuple[int, int]:
-    width, height = _game_window.client_size(hwnd, label=_WINDOW_LABEL)
-    _game_window.warn_non_16_9(width, height, label=_WINDOW_LABEL)
+def _client_size(hwnd: int, *, label: str = _WINDOW_LABEL) -> tuple[int, int]:
+    width, height = _game_window.client_size(hwnd, label=label)
+    if label == _WINDOW_LABEL:
+        _game_window.warn_non_16_9(width, height, label=label)
     return width, height
 
 
@@ -222,8 +229,10 @@ def _read_texts(hwnd: int, roi: _tool_ocr.Box | None = None) -> list[_tool_ocr.O
     return _tool_ocr.ocr_image(frame, roi)
 
 
-def _screen_center(hwnd: int, box: _tool_ocr.Box) -> tuple[int, int]:
-    width, height = _client_size(hwnd)
+def _screen_center(
+    hwnd: int, box: _tool_ocr.Box, *, label: str = _WINDOW_LABEL
+) -> tuple[int, int]:
+    width, height = _client_size(hwnd, label=label)
     x, y, box_width, box_height = box
     return win32gui.ClientToScreen(
         hwnd,
@@ -241,14 +250,17 @@ def _click_box(
     activate: bool = False,
     after_sleep: float | None = None,
     owned_popup: int | None = None,
+    label: str = _WINDOW_LABEL,
 ) -> None:
     """点击 1080p 坐标空间中的一个文字框中心。"""
     with per_monitor_dpi():
         if activate:
             _activate_window(hwnd)
         _require_foreground(hwnd)
-        screen_x, screen_y = _screen_center(hwnd, box)
+        _game_window.require_input_access(hwnd, label=label)
+        screen_x, screen_y = _screen_center(hwnd, box, label=label)
         original_position = pyautogui.position()
+        clicked = False
         try:
             pyautogui.moveTo(screen_x, screen_y)
             _pause(_timing.get().click_delay)
@@ -256,10 +268,12 @@ def _click_box(
             target = win32gui.WindowFromPoint((screen_x, screen_y))
             if target != owned_popup and not _owns_window(hwnd, target):
                 raise RuntimeError("点击位置被其他窗口遮挡")
-            pyautogui.click()
+            pyautogui.click(screen_x, screen_y)
+            clicked = True
             _pause(_timing.get().control_wait if after_sleep is None else after_sleep)
         finally:
-            pyautogui.moveTo(*original_position)
+            if clicked:
+                pyautogui.moveTo(*original_position)
 
 
 def _click_point(
@@ -272,6 +286,7 @@ def _press_escape(hwnd: int) -> None:
     _activate_window(hwnd)
     _pause(0)
     _require_foreground(hwnd)
+    _game_window.require_input_access(hwnd, label=_WINDOW_LABEL)
     pyautogui.press("esc")
     _pause(_timing.get().control_wait)
 
@@ -531,6 +546,7 @@ def _wait_for_actionable_state(
                 next_world_probe = time.monotonic() + _timing.get().scene_probe
                 last_progress = time.monotonic()
                 deadline = max(deadline, time.monotonic() + _IN_GAME_UPDATE_TIMEOUT)
+                _extend_deadline(deadline + 180)
                 continue
         # 游戏内忙碌态：内部下载/编译着色器进行中，跳过静止卡死判定持续等待；
         # 优先级高于公告弹窗（弹窗背后的下载条仍可见，此时不能误按 ESC）
@@ -540,6 +556,7 @@ def _wait_for_actionable_state(
             if busy_seen is None:
                 busy_seen = (busy_keyword, now)
                 deadline = max(deadline, now + _IN_GAME_BUSY_LIMIT_SECONDS)
+                _extend_deadline(deadline + 180)
                 on_log(f"检测到游戏内「{busy_keyword}」，等待游戏处理完成...")
             elif busy_seen[0] != busy_keyword:
                 # 阶段切换（下载→编译着色器）重新计时；次数设上限防反复横跳
@@ -552,6 +569,7 @@ def _wait_for_actionable_state(
                     break
                 busy_seen = (busy_keyword, now)
                 deadline = max(deadline, now + _IN_GAME_BUSY_LIMIT_SECONDS)
+                _extend_deadline(deadline + 180)
                 on_log(f"游戏内进入「{busy_keyword}」阶段，重新计时...")
             elif now - busy_seen[1] >= _IN_GAME_BUSY_LIMIT_SECONDS:
                 on_log(
@@ -639,7 +657,8 @@ def _switch_to_login(
 
     on_log("正在返回登录界面")
     _press_escape(hwnd)
-    _wait_ocr_text(hwnd, ("终端",), timeout=30)
+    if _wait_ocr_text(hwnd, ("终端",), timeout=30) is None:
+        raise RuntimeError("未能打开游戏内终端菜单，请人工确认游戏画面后重试")
     _click_point(
         hwnd,
         round(0.04 * _FRAME_WIDTH),
@@ -647,15 +666,9 @@ def _switch_to_login(
         after_sleep=_timing.get().control_wait,
     )
     back_box = _wait_ocr_text(hwnd, ("返回登录",), timeout=30)
-    if back_box is not None:
-        _click_box(hwnd, back_box, after_sleep=_timing.get().transition_wait)
-    else:
-        _click_point(
-            hwnd,
-            round(0.67 * _FRAME_WIDTH),
-            round(0.63 * _FRAME_HEIGHT),
-            after_sleep=_timing.get().transition_wait,
-        )
+    if back_box is None:
+        raise RuntimeError("未在终端菜单中识别到「返回登录」入口，请人工确认后重试")
+    _click_box(hwnd, back_box, after_sleep=_timing.get().transition_wait)
     if (
         _wait_ocr_text(
             hwnd,
@@ -700,10 +713,33 @@ def _require_foreground(hwnd: int) -> None:
 
 
 def client_running(client_path: Path) -> bool:
-    for process in psutil.process_iter(["exe"]):
-        exe = process.info["exe"]
-        if exe and Path(exe) == client_path:
-            return True
+    try:
+        wanted = client_path.resolve()
+    except OSError:
+        wanted = client_path
+    access_denied = False
+    for process in psutil.process_iter(["name"]):
+        name = process.info.get("name")
+        if not name or name.casefold() != _WUWA_PROCESS.casefold():
+            continue
+        try:
+            exe = process.exe()
+        except psutil.AccessDenied:
+            access_denied = True
+            continue
+        except (psutil.NoSuchProcess, psutil.ZombieProcess):
+            continue
+        if exe:
+            try:
+                resolved = Path(exe).resolve()
+            except OSError:
+                resolved = Path(exe)
+            if resolved == wanted:
+                return True
+    if access_denied:
+        raise RuntimeError(
+            "检测到鸣潮客户端可能以管理员权限运行，请以管理员身份运行本工具后重试"
+        )
     return False
 
 
@@ -782,12 +818,14 @@ def _native_option_index(popup: int, suffix: str) -> int:
     # The Win32 ComboBox exposes the same masked labels it displays. Counting the
     # entire list also catches a duplicate suffix on a different scroll page.
     count = _list_message(popup, win32con.LB_GETCOUNT)
+    if count < 0:
+        raise RuntimeError("未能读取鸣潮登录账号列表")
     matches = []
     for index in range(count):
         size = _list_message(popup, win32con.LB_GETTEXTLEN, index)
         if not 0 < size <= 256:
             continue
-        label = ctypes.create_unicode_buffer(size + 1)
+        label = ctypes.create_unicode_buffer(512)
         if (
             _list_message(popup, win32con.LB_GETTEXT, index, ctypes.addressof(label))
             != size

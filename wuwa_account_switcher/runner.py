@@ -29,23 +29,41 @@ def desktop_lock():
         win32api.CloseHandle(handle)
 
 
+_ALLOWED_LAUNCHERS = frozenset(
+    {"launcher.exe", "wuthering waves.exe", "client-win64-shipping.exe"}
+)
+
+
 def _launch(executable: Path, arguments: list[str]) -> None:
     flags = subprocess.CREATE_NEW_PROCESS_GROUP
     kernel = ctypes.windll.kernel32
     in_job = ctypes.c_int()
-    if (
+    use_breakaway = bool(
         kernel.IsProcessInJob(ctypes.c_void_p(-1), None, ctypes.byref(in_job))
         and in_job.value
-    ):
-        flags |= subprocess.CREATE_BREAKAWAY_FROM_JOB
+    )
+    popen_kwargs = {
+        "cwd": executable.parent,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if use_breakaway:
+        try:
+            subprocess.Popen(
+                [str(executable), *arguments],
+                creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB,
+                **popen_kwargs,
+            )
+            return
+        except PermissionError:
+            # The enclosing Job Object may disallow breakaway; retry within the job.
+            pass
     try:
         subprocess.Popen(
             [str(executable), *arguments],
-            cwd=executable.parent,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
             creationflags=flags,
+            **popen_kwargs,
         )
     except PermissionError as error:
         raise RuntimeError("无法启动游戏，请检查工具与游戏的权限是否一致") from error
@@ -83,7 +101,9 @@ def run(
         startup_token = _startup_timeout.set(settings.startup_timeout)
         starting_token = _starting.set(False)
         stop_token = _stop_event.set(stop)
-        deadline_token = _deadline.set(time.monotonic() + 570)
+        deadline_token = _deadline.set(
+            time.monotonic() + max(570, settings.startup_timeout + 390)
+        )
         # MAS permits unattended runs with the cursor parked in a screen corner.
         # The UI stop event, CLI interruption and focus checks still cancel input.
         previous_failsafe = pyautogui.FAILSAFE
@@ -101,8 +121,17 @@ def run(
                     if settings.launcher
                     else client
                 )
-                if not executable.is_file() or executable.suffix.casefold() != ".exe":
-                    raise ValueError("启动程序路径必须指向可执行文件")
+                if (
+                    not executable.is_file()
+                    or executable.name.casefold() not in _ALLOWED_LAUNCHERS
+                ):
+                    raise ValueError(
+                        "启动程序必须为 launcher.exe、Wuthering Waves.exe 或 Client-Win64-Shipping.exe"
+                    )
+                if executable != client and not client.is_relative_to(
+                    executable.parent
+                ):
+                    raise ValueError("启动程序和客户端必须属于同一鸣潮安装目录")
                 on_log("正在启动鸣潮")
                 if executable.name.casefold() == "launcher.exe":
                     from .launcher import start_from_launcher

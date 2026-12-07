@@ -64,8 +64,10 @@ def resolve(path: Path, args: argparse.Namespace):
 def main(argv: list[str] | None = None) -> int:
     if argv is None:
         # MAS decodes captured process output as UTF-8 first.
-        sys.stdout.reconfigure(encoding="utf-8")
-        sys.stderr.reconfigure(encoding="utf-8")
+        if sys.stdout is not None:
+            sys.stdout.reconfigure(encoding="utf-8")
+        if sys.stderr is not None:
+            sys.stderr.reconfigure(encoding="utf-8")
     arguments = sys.argv[1:] if argv is None else argv
     args = parser().parse_args(arguments)
     try:

@@ -100,11 +100,29 @@ def save(path: Path, settings: Settings) -> None:
         mode="w", encoding="utf-8", dir=path.parent, delete=False
     ) as stream:
         temporary = Path(stream.name)
+        try:
+            stream.write(
+                json.dumps(asdict(settings), ensure_ascii=False, indent=2) + "\n"
+            )
+            stream.flush()
+            os.fsync(stream.fileno())
+        except BaseException:
+            stream.close()
+            temporary.unlink(missing_ok=True)
+            raise
     try:
-        temporary.write_text(
-            json.dumps(asdict(settings), ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def backup_corrupted(path: Path) -> Path | None:
+    if not path.is_file():
+        return None
+    backup = path.with_name(f"{path.name}.bak")
+    counter = 1
+    while backup.exists():
+        backup = path.with_name(f"{path.name}.bak.{counter}")
+        counter += 1
+    path.replace(backup)
+    return backup

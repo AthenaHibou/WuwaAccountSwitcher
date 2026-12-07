@@ -33,6 +33,7 @@
 的 win32 依赖惰性导入，在其它平台导入本模块不会失败。
 """
 
+import ctypes
 import logging
 import time
 from collections.abc import Callable
@@ -68,6 +69,40 @@ def _win32():
     import win32process
 
     return win32api, win32con, win32gui, win32process
+
+
+def is_admin() -> bool:
+    """判断当前进程是否以管理员权限运行。"""
+
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except (AttributeError, OSError):
+        return False
+
+
+def require_input_access(hwnd: int, *, label: str) -> None:
+    """检测当前进程是否能向目标窗口发送模拟输入（规避 UIPI 静默丢弃点击）。"""
+
+    if is_admin():
+        return
+    _, _, _, win32process = _win32()
+    try:
+        _, pid = win32process.GetWindowThreadProcessId(hwnd)
+    except Exception:
+        return
+    if not pid:
+        return
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    process_query_information = 0x0400
+    handle = kernel32.OpenProcess(process_query_information, False, pid)
+    if handle:
+        kernel32.CloseHandle(handle)
+        return
+    if ctypes.get_last_error() == 5:
+        raise RuntimeError(
+            f"{label}正以管理员权限运行，当前工具权限不足，模拟点击会被系统拦截。"
+            "请以管理员身份运行本工具后重试"
+        )
 
 
 def process_name(pid: int) -> str | None:
@@ -130,7 +165,12 @@ def find_window(
             (process_names,) if isinstance(process_names, str) else tuple(process_names)
         )
         wanted = {name.casefold() for name in names}
-    wanted_exe = Path(exe_path) if exe_path is not None else None
+    wanted_exe: Path | None = None
+    if exe_path is not None:
+        try:
+            wanted_exe = Path(exe_path).resolve()
+        except OSError:
+            wanted_exe = Path(exe_path)
     candidates: list[int] = []
 
     def _enum(hwnd: int, _lparam: int) -> bool:
@@ -154,7 +194,13 @@ def find_window(
                 return True
         if wanted_exe is not None:
             exe = process_exe(pid)
-            if exe is None or Path(exe) != wanted_exe:
+            if exe is None:
+                return True
+            try:
+                resolved_exe = Path(exe).resolve()
+            except OSError:
+                resolved_exe = Path(exe)
+            if resolved_exe != wanted_exe:
                 return True
         candidates.append(hwnd)
         return True
@@ -268,19 +314,18 @@ def activate_window(
         win32gui.ShowWindow(hwnd, show_command)
         wait(_SHOW_SETTLE_SECONDS)
     try:
-        if win32gui.GetForegroundWindow() != hwnd:
-            foreground = win32gui.GetForegroundWindow()
-            fg_thread = win32process.GetWindowThreadProcessId(foreground)[0]
-            win32process.AttachThreadInput(
-                win32api.GetCurrentThreadId(), fg_thread, True
-            )
+        foreground = win32gui.GetForegroundWindow()
+        current_thread = win32api.GetCurrentThreadId()
+        fg_thread = (
+            win32process.GetWindowThreadProcessId(foreground)[0] if foreground else 0
+        )
+        if foreground != hwnd and fg_thread and fg_thread != current_thread:
+            win32process.AttachThreadInput(current_thread, fg_thread, True)
             try:
                 win32gui.BringWindowToTop(hwnd)
                 win32gui.SetForegroundWindow(hwnd)
             finally:
-                win32process.AttachThreadInput(
-                    win32api.GetCurrentThreadId(), fg_thread, False
-                )
+                win32process.AttachThreadInput(current_thread, fg_thread, False)
         else:
             win32gui.BringWindowToTop(hwnd)
             win32gui.SetForegroundWindow(hwnd)

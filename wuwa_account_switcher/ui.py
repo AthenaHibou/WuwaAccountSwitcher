@@ -2,6 +2,7 @@
 
 import queue
 import subprocess
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from threading import Event, Thread
@@ -30,8 +31,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import mas
-from .config import DEFAULT_STARTUP_TIMEOUT, Settings, Timing, load, save, valid_account
+from . import game_window, mas
+from .config import (
+    DEFAULT_STARTUP_TIMEOUT,
+    Settings,
+    Timing,
+    backup_corrupted,
+    load,
+    save,
+    valid_account,
+)
 from .installation import locate_installation
 from .tutorial import TourStep, TutorialOverlay
 
@@ -116,6 +125,38 @@ def _notify(
     dialog.exec()
 
 
+def _confirm(parent: QWidget | None, title: str, text: str) -> bool:
+    dialog = QMessageBox(
+        QMessageBox.Icon.Question,
+        title,
+        text,
+        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        parent,
+    )
+    dialog.setDefaultButton(QMessageBox.StandardButton.No)
+    dialog.setOption(QMessageBox.Option.DontUseNativeDialog)
+    dialog.setTextFormat(Qt.TextFormat.PlainText)
+    dialog.setStyleSheet(_STYLE)
+    return dialog.exec() == QMessageBox.StandardButton.Yes
+
+
+@contextmanager
+def _gui_instance_lock():
+    import win32api
+    import win32event
+
+    handle = win32event.CreateMutex(None, False, r"Local\WuwaAccountSwitcherGUI")
+    acquired = False
+    try:
+        status = win32event.WaitForSingleObject(handle, 0)
+        acquired = status in (0, 0x80)
+        yield acquired
+    finally:
+        if acquired:
+            win32event.ReleaseMutex(handle)
+        win32api.CloseHandle(handle)
+
+
 def _card() -> tuple[QFrame, QVBoxLayout]:
     frame = QFrame()
     frame.setObjectName("card")
@@ -129,6 +170,7 @@ class ConfigWindow(QMainWindow):
     def __init__(self, path: Path, settings: Settings) -> None:
         super().__init__()
         self.path = path
+        self.saved_settings = settings
         self.accounts = dict(settings.accounts)
         self.stop = Event()
         self.messages = queue.SimpleQueue()
@@ -160,6 +202,7 @@ class ConfigWindow(QMainWindow):
         side.setMinimumWidth(332)
         content.addWidget(side, 4)
         tabs = QTabWidget()
+        self.tabs = tabs
         tabs.setDocumentMode(True)
         tabs.tabBar().setDrawBase(False)
         panel.addWidget(tabs)
@@ -216,6 +259,10 @@ class ConfigWindow(QMainWindow):
         self.suffix.textChanged.connect(self.update_command)
         self.refresh_accounts(settings.account)
         self._record("就绪")
+        if not game_window.is_admin():
+            self._record(
+                "提示：当前未以管理员身份运行。鸣潮启动器与客户端默认需要管理员权限，如点击无响应请以管理员身份启动本工具。"
+            )
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.poll)
         self.timer.start(100)
@@ -234,14 +281,15 @@ class ConfigWindow(QMainWindow):
         self.status.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.status.setMinimumWidth(73)
         self.status.setFixedHeight(36)
-        self.cancel_button = _button("取消测试", self.stop.set)
+        self.cancel_button = _button("取消测试", self.cancel_test)
         self.cancel_button.setEnabled(False)
+        self.save_button = _button("保存配置", self.save)
         self.test_button = _button("测试启动并切换", self.test, primary=True)
         self.help_button = _button("使用教程", self.show_tutorial)
         for widget in (
             self.help_button,
             self.status,
-            _button("保存配置", self.save),
+            self.save_button,
             self.cancel_button,
             self.test_button,
         ):
@@ -503,14 +551,45 @@ class ConfigWindow(QMainWindow):
                 self, QMessageBox.Icon.Warning, "账号格式错误", "请输入四位手机号尾号。"
             )
             return
+        existed = suffix in self.accounts
         self.accounts[suffix] = self.name.text().strip()
         self.refresh_accounts(suffix)
+        action = "更新" if existed else "添加"
+        self._record(f"已{action}尾号 {suffix}，保存配置后生效。")
 
     def remove_account(self):
         suffix = self.account()
-        if suffix:
-            del self.accounts[suffix]
-            self.refresh_accounts()
+        if not suffix:
+            return
+        remark = self.accounts.get(suffix, "")
+        label = f"{remark}（尾号 {suffix}）" if remark else f"尾号 {suffix}"
+        if not _confirm(self, "移除账号", f"确定要移除账号 {label} 吗？"):
+            return
+        del self.accounts[suffix]
+        self.refresh_accounts()
+        self._record(f"已移除尾号 {suffix}，保存配置后生效。")
+
+    def _has_unsaved_changes(self) -> bool:
+        try:
+            return self.settings() != self.saved_settings
+        except ValueError:
+            return True
+
+    def _set_running_ui(self, running: bool) -> None:
+        self.test_button.setEnabled(not running)
+        self.help_button.setEnabled(not running)
+        self.save_button.setEnabled(not running)
+        self.account_list.setEnabled(not running)
+        self.account_editor.setEnabled(not running)
+        self.tabs.setEnabled(not running)
+        self.cancel_button.setEnabled(running)
+
+    def cancel_test(self) -> None:
+        if self.running and not self.stop.is_set():
+            self.stop.set()
+            self.cancel_button.setEnabled(False)
+            self.status.setText("取消中")
+            self._record("正在取消测试...")
 
     def settings(self) -> Settings:
         try:
@@ -550,6 +629,7 @@ class ConfigWindow(QMainWindow):
         except (OSError, ValueError) as error:
             _notify(self, QMessageBox.Icon.Warning, "保存失败", str(error))
             return False
+        self.saved_settings = settings
         self._apply_accounts(settings)
         self._record("配置已保存")
         return True
@@ -575,20 +655,35 @@ class ConfigWindow(QMainWindow):
             self._record("已复制命令")
 
     def export(self):
+        if self.running:
+            return
         account = self.suffix.text().strip() or self.account()
         if not valid_account(account):
             return
+        if self._has_unsaved_changes():
+            if not _confirm(
+                self,
+                "保存并导出",
+                "当前配置有未保存的更改。导出前需要先保存配置，是否保存并继续？",
+            ):
+                return
+            if not self.save():
+                return
         selected, _ = QFileDialog.getSaveFileName(
             self,
             "导出任务前脚本",
             f"wuwa-account-{account}.cmd",
             "Windows 批处理 (*.cmd)",
         )
-        if not selected or not self.save():
+        if not selected:
             return
         target = Path(selected)
         if target.suffix.lower() != ".cmd":
             target = target.with_suffix(".cmd")
+            if target.exists() and not _confirm(
+                self, "覆盖文件", f"目标文件 {target.name} 已存在，是否覆盖？"
+            ):
+                return
         try:
             mas.export(target, mas.command(self.path, account, self.mode.currentText()))
         except (OSError, ValueError) as error:
@@ -615,9 +710,7 @@ class ConfigWindow(QMainWindow):
         self._apply_accounts(settings)
         self.running = True
         self.stop.clear()
-        self.test_button.setEnabled(False)
-        self.help_button.setEnabled(False)
-        self.cancel_button.setEnabled(True)
+        self._set_running_ui(True)
         self.status.setText("测试中")
         self._record(f"开始测试尾号 {settings.account}")
         Thread(target=self.run_test, args=(settings,), daemon=True).start()
@@ -648,9 +741,7 @@ class ConfigWindow(QMainWindow):
             if kind != "log":
                 self.running = False
                 self.status.setText(kind)
-                self.test_button.setEnabled(True)
-                self.help_button.setEnabled(True)
-                self.cancel_button.setEnabled(False)
+                self._set_running_ui(False)
                 if self.closing:
                     self.close()
                     return
@@ -658,10 +749,16 @@ class ConfigWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent) -> None:
         if self.running:
             self.closing = True
-            self.stop.set()
+            self.cancel_test()
             event.ignore()
-        else:
-            event.accept()
+            return
+        if self.isVisible() and self._has_unsaved_changes():
+            if not _confirm(
+                self, "未保存的配置", "当前配置有未保存的更改，确定放弃并关闭吗？"
+            ):
+                event.ignore()
+                return
+        event.accept()
 
 
 def split_windows_arguments(value: str) -> list[str]:
@@ -690,12 +787,40 @@ def show(path: Path):
     app = QApplication([])
     app.setStyle("Fusion")
     app.setFont(QFont("Microsoft YaHei UI", 10))
-    try:
-        settings = load(path)
-    except (OSError, ValueError, TypeError) as error:
-        _notify(None, QMessageBox.Icon.Critical, "配置读取失败", str(error))
-        raise
-    window = ConfigWindow(path, settings)
-    window.show()
-    QTimer.singleShot(250, window.show_startup_tutorial)
-    app.exec()
+    with _gui_instance_lock() as acquired:
+        if not acquired:
+            _notify(
+                None,
+                QMessageBox.Icon.Information,
+                "窗口已打开",
+                "鸣潮账号切换配置窗口已在运行中，请直接切换到已打开的窗口。",
+            )
+            return
+        recovered_backup: Path | None = None
+        try:
+            settings = load(path)
+        except (OSError, ValueError, TypeError) as error:
+            if _confirm(
+                None,
+                "配置读取失败",
+                f"无法读取配置文件：{error}\n\n是否备份原配置文件并使用默认设置启动？",
+            ):
+                try:
+                    recovered_backup = backup_corrupted(path)
+                except OSError as backup_error:
+                    _notify(
+                        None,
+                        QMessageBox.Icon.Critical,
+                        "备份失败",
+                        f"无法备份损坏的配置文件：{backup_error}",
+                    )
+                    raise
+                settings = Settings()
+            else:
+                raise
+        window = ConfigWindow(path, settings)
+        if recovered_backup is not None:
+            window._record(f"已将损坏的配置备份至 {recovered_backup.name} 并恢复默认设置")
+        window.show()
+        QTimer.singleShot(250, window.show_startup_tutorial)
+        app.exec()

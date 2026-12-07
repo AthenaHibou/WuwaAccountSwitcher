@@ -36,7 +36,11 @@ def preview(arguments: list[str]) -> str:
 def export(path: Path, arguments: list[str]) -> None:
     # Paths are quoted before percent expansion. Delayed expansion stays off for ! in paths.
     if any(
-        '"' in argument or "\n" in argument or "\r" in argument
+        '"' in argument
+        or "\n" in argument
+        or "\r" in argument
+        or "\x00" in argument
+        or argument.endswith("\\")
         for argument in arguments
     ):
         raise ValueError("启动参数包含批处理文件无法表示的字符")

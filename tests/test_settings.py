@@ -72,6 +72,26 @@ class SettingsTest(unittest.TestCase):
             self.assertIn('"0123" "--no-enter-game"', contents)
             self.assertTrue(contents.endswith("exit /b %errorlevel%\n"))
 
+    def test_export_rejects_trailing_backslash(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "bad.cmd"
+            with self.assertRaises(ValueError):
+                mas.export(path, ["tool.exe", "--config", "C:\\bad\\"])
+
+    def test_backup_corrupted_creates_unique_backup(self):
+        from wuwa_account_switcher.config import backup_corrupted
+
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "settings.json"
+            path.write_text("{broken", encoding="utf-8")
+            first = backup_corrupted(path)
+            self.assertEqual(first, Path(temp) / "settings.json.bak")
+            self.assertFalse(path.exists())
+            path.write_text("{broken2", encoding="utf-8")
+            second = backup_corrupted(path)
+            self.assertEqual(second, Path(temp) / "settings.json.bak.1")
+            self.assertEqual(second.read_text(encoding="utf-8"), "{broken2")
+
 
 if __name__ == "__main__":
     unittest.main()
