@@ -1,0 +1,27 @@
+[project]
+name = "wuwa-account-switcher"
+version = "0.1.0"
+description = "Standalone Windows launcher and saved-account switcher for Wuthering Waves"
+requires-python = ">=3.11,<3.14"
+license = "AGPL-3.0-or-later"
+dependencies = [
+    "numpy>=1.26",
+    "Pillow>=10.2",
+    "psutil>=5.9",
+    "PyAutoGUI>=0.9.54",
+    "pywin32>=306; sys_platform == 'win32'",
+    "rapidocr-onnxruntime==1.4.4",
+]
+
+[project.scripts]
+wuwa-account-switcher = "wuwa_account_switcher.cli:main"
+
+[dependency-groups]
+build = ["pyinstaller>=6.16,<7"]
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["wuwa_account_switcher*"]
